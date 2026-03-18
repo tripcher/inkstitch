@@ -43,64 +43,107 @@ stitch_height = 1.398
 # to add enough padding on the long sides of the stitch would waste a ton
 # of space on the short sides and significantly slow down rendering.
 
-# The specific extent of the whiskers (0.55 parallel to the stitch, 0.1 perpendicular)
-# was found by experimentation. It seems to work with almost no artifacting.
+# The specific extent of the whiskers (0.8 parallel to the stitch, 0.8 perpendicular)
+# must be large enough to contain the shadow (offset + 3*stdDeviation ≈ 0.75px)
+# from the realistic filter in any screen-space direction, since the shadow falls
+# down-right in screen coordinates regardless of stitch angle.
+# The heightmap blur (stdDeviation=0.8) also benefits from the extra buffer.
 stitch_path = (
     "M0,0"  # Start point
-    "l0.55,-0.1,-0.55,0.1"  # Bottom-right whisker
+    "l0.8,-0.8,-0.8,0.8"  # Bottom-right whisker
     "c0.613,0,0.613,1.4,0,1.4"  # Right endcap
-    "l0.55,0.1,-0.55,-0.1"  # Top-right whisker
+    "l0.8,0.8,-0.8,-0.8"  # Top-right whisker
     "h-%s"  # Stitch length
-    "l-0.55,0.1,0.55,-0.1"  # Top-left whisker
+    "l-0.8,0.8,0.8,-0.8"  # Top-left whisker
     "c-0.613,0,-0.613,-1.4,0,-1.4"  # Left endcap
-    "l-0.55,-0.1,0.55,0.1"  # Bottom-left whisker
+    "l-0.8,-0.8,0.8,0.8"  # Bottom-left whisker
     "z")  # return to start
 
 
 def generate_realistic_filter() -> inkex.BaseElement:
     """
     Return a copy of the realistic stitch filter, ready to add to svg defs.
+
+    The filter applies diffuse + specular lighting and a drop shadow to
+    each stitch path to give a 3D embroidered appearance.
     """
     filter = inkex.Filter(attrib={
-       "style": "color-interpolation-filters:sRGB",
-       "id": "realistic-stitch-filter",
-       "x": "0",
-       "width": "1",
-       "y": "0",
-       "height": "1",
-       inkex.addNS('auto-region', 'inkscape'): "false",
+        "style": "color-interpolation-filters:linearRGB",
+        "id": "realistic-stitch-filter",
+        "x": "0",
+        "y": "0",
+        "width": "1",
+        "height": "1",
+        inkex.addNS('auto-region', 'inkscape'): "false",
     })
 
+    light_attrib = {"azimuth": "135", "elevation": "55"}
+
     filter.add(
+        # Shadow: offset + blur the alpha, then clip to a black flood
+        inkex.Filter.Offset(attrib={
+            "in": "SourceAlpha", "dx": "0.1", "dy": "0.15", "result": "offsetAlpha",
+        }),
         inkex.Filter.GaussianBlur(attrib={
-            "edgeMode": "none",
-            "stdDeviation": "0.9",
-            "in": "SourceAlpha",
+            "in": "offsetAlpha", "stdDeviation": "0.2", "result": "blurShadow",
         }),
-        inkex.Filter.SpecularLighting(
-            inkex.Filter.DistantLight(attrib={
-                "azimuth": "154",
-                "elevation": "112",
-            }), attrib={
-                "result": "result2",
-                "surfaceScale": "4.29",
-                "specularConstant": "0.65",
-                "specularExponent": "1.6",
-            }
+        inkex.Filter.Flood(attrib={
+            "flood-color": "black", "flood-opacity": "0.15", "result": "shadowFlood",
+        }),
+        inkex.Filter.Composite(attrib={
+            "in": "shadowFlood", "in2": "blurShadow", "operator": "in", "result": "shadow",
+        }),
+
+        # Heightmap for lighting (blurred alpha gives rounded cross-section)
+        inkex.Filter.GaussianBlur(attrib={
+            "in": "SourceAlpha", "stdDeviation": "0.8", "edgeMode": "none", "result": "heightmap",
+        }),
+
+        # Diffuse lighting — base illumination
+        inkex.Filter.DiffuseLighting(
+            inkex.Filter.DistantLight(attrib=light_attrib),
+            attrib={
+                "in": "heightmap", "surfaceScale": "3.5",
+                "diffuseConstant": "1.0", "result": "diffuse",
+            },
         ),
+
+        # Apply ambient + diffuse to source color
+        # result = 0.65 * source * diffuse + 0.35 * source
+        #        = source * (0.35 + 0.65 * diffuse)
+        # Full light (diffuse=1): original brightness
+        # No light (diffuse=0):   35% brightness (natural darkening)
         inkex.Filter.Composite(attrib={
-            "in2": "SourceAlpha",
-            "operator": "atop",
+            "in": "SourceGraphic", "in2": "diffuse", "operator": "arithmetic",
+            "k1": "0.65", "k2": "0.35", "k3": "0", "k4": "0", "result": "litSource",
         }),
+
+        # Specular highlights
+        inkex.Filter.SpecularLighting(
+            inkex.Filter.DistantLight(attrib=light_attrib),
+            attrib={
+                "in": "heightmap", "surfaceScale": "3.5",
+                "specularConstant": "0.4", "specularExponent": "12",
+                "result": "specular",
+            },
+        ),
+
+        # Mask specular to stitch shape
         inkex.Filter.Composite(attrib={
-            "in2": "SourceGraphic",
-            "operator": "arithmetic",
-            "result": "result3",
-            "k1": "0",
-            "k2": "0.8",
-            "k3": "1.2",
-            "k4": "0",
-        })
+            "in": "specular", "in2": "SourceAlpha", "operator": "atop", "result": "maskedSpecular",
+        }),
+
+        # Combine lit source + specular
+        inkex.Filter.Composite(attrib={
+            "in": "litSource", "in2": "maskedSpecular", "operator": "arithmetic",
+            "k1": "0", "k2": "1", "k3": "0.5", "k4": "0", "result": "finalStitch",
+        }),
+
+        # Merge shadow underneath the finished stitch
+        inkex.Filter.Merge(
+            inkex.Filter.MergeNode(attrib={"in": "shadow"}),
+            inkex.Filter.MergeNode(attrib={"in": "finalStitch"}),
+        ),
     )
 
     return filter
@@ -168,7 +211,7 @@ def get_correction_transform(svg):
 
 def color_block_to_realistic_stitches(color_block, svg, destination, render_jumps=True):
     for point_list in color_block_to_point_lists(color_block, render_jumps):
-        color = color_block.color.visible_on_white.darker.to_hex_str()
+        color = color_block.color.visible_on_white.to_hex_str()
         start = point_list[0]
         for point in point_list[1:]:
             destination.append(inkex.PathElement(attrib={

@@ -11,6 +11,21 @@ from pystitch.EmbThread import EmbThread
 
 
 class ThreadColor(object):
+    @staticmethod
+    def _preserve_chroma(hls_old, l_new):
+        """Adjust S to preserve original chroma when L changes in HLS.
+
+        In HLS, chroma = S * (1 - |2L - 1|). When L changes, we need to
+        recalculate S to keep chroma constant, otherwise near-white colors
+        get a strong color tint when lightness is reduced.
+        """
+        h, l_old, s_old = hls_old
+        denom_old = 1.0 - abs(2.0 * l_old - 1.0)
+        chroma = s_old * denom_old
+        denom_new = 1.0 - abs(2.0 * l_new - 1.0)
+        s_new = min(s_old, chroma / denom_new) if denom_new > 1e-10 else 0.0
+        return s_new
+
     def __init__(self, color, name=None, number=None, manufacturer=None, description=None, chart=None):  # noqa: C901
         self.rgb = None
 
@@ -138,6 +153,7 @@ class ThreadColor(object):
         # Capping lightness should make the color visible without changing it
         # too much.
         if hls[1] > 0.85:
+            hls[2] = self._preserve_chroma(tuple(hls), 0.85)
             hls[1] = 0.85
 
         color = colorsys.hls_to_rgb(*hls)
@@ -181,7 +197,9 @@ class ThreadColor(object):
 
         # Capping lightness should make the color visible without changing it
         # too much.
-        hls[1] *= 0.75
+        l_new = hls[1] * 0.75
+        hls[2] = self._preserve_chroma(tuple(hls), l_new)
+        hls[1] = l_new
 
         color = colorsys.hls_to_rgb(*hls)
 
